@@ -1,0 +1,36 @@
+[project]
+name = "annotated-transformer"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Felix9863", email = "116855530+Felix9863@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "altair>=6.3.0",
+    "black>=26.10.1",
+    "flake8>=7.4.1",
+    "gputil>=1.4.0",
+    "jupytext>=1.19.6",
+    "pandas>=3.1.0",
+    "spacy>=3.8.18",
+    "torch>=2.14.1",
+    "torchvision>=0.29.1",
+    "wandb>=0.31.0",
+]
+
+[project.scripts]
+annotated-transformer = "annotated_transformer:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
