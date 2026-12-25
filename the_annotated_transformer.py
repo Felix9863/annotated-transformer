@@ -101,13 +101,14 @@
 # %% id="NwClcbH6Tsp8"
 # # Uncomment for colab
 # #
-# # !pip install -q torchdata==0.3.0 torchtext==0.12 spacy==3.2 altair GPUtil
+# # !pip install -r requirements.txt
 # # !python -m spacy download de_core_news_sm
 # # !python -m spacy download en_core_web_sm
 
 
 # %% id="v1-1MX6oTsp9"
 import os
+import pickle
 from os.path import exists
 import torch
 import torch.nn as nn
@@ -118,10 +119,8 @@ import time
 from torch.optim.lr_scheduler import LambdaLR
 import pandas as pd
 import altair as alt
-from torchtext.data.functional import to_map_style_dataset
 from torch.utils.data import DataLoader
-from torchtext.vocab import build_vocab_from_iterator
-import torchtext.datasets as datasets
+from transformer_data import Multi30k, Vocabulary, build_vocab_from_iterator
 import spacy
 import GPUtil
 import warnings
@@ -1119,7 +1118,11 @@ def example_learning_schedule():
         alt.Chart(opts_data)
         .mark_line()
         .properties(width=600)
-        .encode(x="step", y="Learning Rate", color="model_size:warmup:N")
+        .encode(
+            x="step",
+            y="Learning Rate",
+            color=alt.Color(field="model_size:warmup", type="nominal"),
+        )
         .interactive()
     )
 
@@ -1388,28 +1391,16 @@ def example_simple_model():
 # %% [markdown] id="8y9dpfolTsqL" tags=[]
 # ## Data Loading
 #
-# > We will load the dataset using torchtext and spacy for
+# > We will load the original Multi30k splits and use spacy for
 # > tokenization.
 
 # %%
-# Load spacy tokenizer models, download them if they haven't been
-# downloaded already
+# Load the same spaCy tokenizer models (see README for installation).
 
 
 def load_tokenizers():
-
-    try:
-        spacy_de = spacy.load("de_core_news_sm")
-    except IOError:
-        os.system("python -m spacy download de_core_news_sm")
-        spacy_de = spacy.load("de_core_news_sm")
-
-    try:
-        spacy_en = spacy.load("en_core_web_sm")
-    except IOError:
-        os.system("python -m spacy download en_core_web_sm")
-        spacy_en = spacy.load("en_core_web_sm")
-
+    spacy_de = spacy.load("de_core_news_sm")
+    spacy_en = spacy.load("en_core_web_sm")
     return spacy_de, spacy_en
 
 
@@ -1434,7 +1425,7 @@ def build_vocabulary(spacy_de, spacy_en):
         return tokenize(text, spacy_en)
 
     print("Building German Vocabulary ...")
-    train, val, test = datasets.Multi30k(language_pair=("de", "en"))
+    train, val, test = Multi30k(language_pair=("de", "en"))
     vocab_src = build_vocab_from_iterator(
         yield_tokens(train + val + test, tokenize_de, index=0),
         min_freq=2,
@@ -1442,7 +1433,7 @@ def build_vocabulary(spacy_de, spacy_en):
     )
 
     print("Building English Vocabulary ...")
-    train, val, test = datasets.Multi30k(language_pair=("de", "en"))
+    train, val, test = Multi30k(language_pair=("de", "en"))
     vocab_tgt = build_vocab_from_iterator(
         yield_tokens(train + val + test, tokenize_en, index=1),
         min_freq=2,
@@ -1458,9 +1449,21 @@ def build_vocabulary(spacy_de, spacy_en):
 def load_vocab(spacy_de, spacy_en):
     if not exists("vocab.pt"):
         vocab_src, vocab_tgt = build_vocabulary(spacy_de, spacy_en)
-        torch.save((vocab_src, vocab_tgt), "vocab.pt")
+        torch.save(
+            (vocab_src.state_dict(), vocab_tgt.state_dict()), "vocab.pt"
+        )
     else:
-        vocab_src, vocab_tgt = torch.load("vocab.pt")
+        try:
+            states = torch.load("vocab.pt", weights_only=True)
+        except (ModuleNotFoundError, pickle.UnpicklingError) as e:
+            raise RuntimeError(
+                "Legacy TorchText vocab.pt is unsupported. Rename it and "
+                "rebuild the vocabulary using the same data and tokenizers. "
+                "Existing model weights require exactly the same token IDs."
+            ) from e
+        vocab_src, vocab_tgt = (
+            Vocabulary.from_state_dict(state) for state in states
+        )
     print("Finished.\nVocabulary sizes:")
     print(len(vocab_src))
     print(len(vocab_tgt))
@@ -1577,17 +1580,15 @@ def create_dataloaders(
             pad_id=vocab_src.get_stoi()["<blank>"],
         )
 
-    train_iter, valid_iter, test_iter = datasets.Multi30k(
+    train_iter, valid_iter, test_iter = Multi30k(
         language_pair=("de", "en")
     )
 
-    train_iter_map = to_map_style_dataset(
-        train_iter
-    )  # DistributedSampler needs a dataset len()
+    train_iter_map = train_iter  # Already map-style, with a dataset len().
     train_sampler = (
         DistributedSampler(train_iter_map) if is_distributed else None
     )
-    valid_iter_map = to_map_style_dataset(valid_iter)
+    valid_iter_map = valid_iter
     valid_sampler = (
         DistributedSampler(valid_iter_map) if is_distributed else None
     )
@@ -1752,7 +1753,11 @@ def load_trained_model():
         train_model(vocab_src, vocab_tgt, spacy_de, spacy_en, config)
 
     model = make_model(len(vocab_src), len(vocab_tgt), N=6)
-    model.load_state_dict(torch.load("multi30k_model_final.pt"))
+    model.load_state_dict(
+        torch.load(
+            "multi30k_model_final.pt", map_location="cpu", weights_only=True
+        )
+    )
     return model
 
 
@@ -1903,8 +1908,6 @@ def check_outputs(
 
 
 def run_model_example(n_examples=5):
-    global vocab_src, vocab_tgt, spacy_de, spacy_en
-
     print("Preparing Data ...")
     _, valid_dataloader = create_dataloaders(
         torch.device("cpu"),
@@ -1920,7 +1923,9 @@ def run_model_example(n_examples=5):
 
     model = make_model(len(vocab_src), len(vocab_tgt), N=6)
     model.load_state_dict(
-        torch.load("multi30k_model_final.pt", map_location=torch.device("cpu"))
+        torch.load(
+            "multi30k_model_final.pt", map_location="cpu", weights_only=True
+        )
     )
 
     print("Checking Model Outputs:")
